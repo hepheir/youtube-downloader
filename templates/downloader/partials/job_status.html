@@ -1,0 +1,26 @@
+<article
+  class="job-card"
+  {% if job.status == "queued" or job.status == "running" or job.status == "postprocessing" %}
+    hx-get="{% url 'downloader:job_status' job.id %}"
+    hx-trigger="every 2s"
+    hx-swap="outerHTML"
+  {% endif %}
+>
+  <div class="job-topline">
+    <strong>{{ job.title|default:job.url }}</strong>
+    <span>{{ job.get_format_display }} · {{ job.selected_quality }}{% if job.format == "mp4" and job.selected_quality != "best" %}p{% elif job.format == "mp3" %} kbps{% endif %}</span>
+  </div>
+  <div class="progress">
+    <div style="width: {{ job.progress }}%"></div>
+  </div>
+  <div class="job-status">
+    <span>{{ job.get_status_display }}</span>
+    <span>{{ job.progress }}%</span>
+  </div>
+  {% if job.status == "completed" and job.downloaded_file %}
+    <a class="button" href="{% url 'downloader:download_file' job.downloaded_file.id %}">파일 다운로드</a>
+  {% elif job.status == "failed" %}
+    <p class="error-text">{{ job.error }}</p>
+  {% endif %}
+</article>
+

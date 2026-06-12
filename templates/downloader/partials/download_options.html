@@ -1,0 +1,83 @@
+<div class="video-summary">
+  {% if video.thumbnail %}
+    <img src="{{ video.thumbnail }}" alt="">
+  {% endif %}
+  <div>
+    <h2>{{ video.title|default:"제목 없음" }}</h2>
+    {% if video.duration %}
+      <p>{{ video.duration }}초</p>
+    {% endif %}
+  </div>
+</div>
+
+<form
+  hx-post="{% url 'downloader:create_job' %}"
+  hx-target="#job-output"
+  hx-swap="afterbegin"
+  class="download-form"
+>
+  {% csrf_token %}
+  <input type="hidden" name="url" value="{{ video.url }}">
+
+  <fieldset>
+    <legend>포맷</legend>
+    <label class="choice">
+      <input type="radio" name="format" value="mp3" checked data-format-toggle="mp3">
+      MP3
+    </label>
+    <label class="choice">
+      <input type="radio" name="format" value="mp4" data-format-toggle="mp4">
+      MP4
+    </label>
+  </fieldset>
+
+  <div class="quality-groups">
+    <fieldset id="mp3-quality">
+      <legend>MP3 음질</legend>
+      {% for quality in mp3_qualities %}
+        <label class="choice">
+          <input type="radio" name="quality_mp3" value="{{ quality }}" {% if quality == default_mp3_quality %}checked{% endif %}>
+          {{ quality }} kbps
+        </label>
+      {% endfor %}
+    </fieldset>
+
+    <fieldset id="mp4-quality" hidden>
+      <legend>MP4 화질</legend>
+      <label class="choice">
+        <input type="radio" name="quality_mp4" value="{{ best_quality }}" {% if default_mp4_quality == best_quality %}checked{% endif %}>
+        최고화질
+      </label>
+      {% for height in video.available_mp4_heights %}
+        <label class="choice">
+          <input type="radio" name="quality_mp4" value="{{ height }}" {% if default_mp4_quality == height|stringformat:"s" %}checked{% endif %}>
+          {{ height }}p
+        </label>
+      {% endfor %}
+    </fieldset>
+  </div>
+
+  <input id="selected-quality" type="hidden" name="quality" value="{{ default_mp3_quality }}">
+  <button type="submit">다운로드 시작</button>
+</form>
+
+<script>
+  (function () {
+    const form = document.currentScript.previousElementSibling;
+    const mp3Group = form.querySelector("#mp3-quality");
+    const mp4Group = form.querySelector("#mp4-quality");
+    const selectedQuality = form.querySelector("#selected-quality");
+
+    function syncQuality() {
+      const format = form.querySelector("input[name='format']:checked").value;
+      mp3Group.hidden = format !== "mp3";
+      mp4Group.hidden = format !== "mp4";
+      const qualityName = format === "mp3" ? "quality_mp3" : "quality_mp4";
+      const checked = form.querySelector(`input[name='${qualityName}']:checked`);
+      selectedQuality.value = checked ? checked.value : "";
+    }
+
+    form.addEventListener("change", syncQuality);
+    syncQuality();
+  })();
+</script>
