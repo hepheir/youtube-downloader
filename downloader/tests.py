@@ -8,10 +8,15 @@ from .models import DownloadJob, DownloadedFile, VideoInfo
 from .services import (
     BEST_QUALITY,
     DEFAULT_MP3_QUALITY,
+    build_display_filename,
     build_ytdlp_options,
     create_job,
     default_mp4_quality,
     extract_mp4_heights,
+    quality_label,
+    rename_completed_file,
+    safe_filename_stem,
+    unique_path,
     validate_public_url,
 )
 
@@ -70,6 +75,54 @@ class ServiceTests(TestCase):
 
         self.assertIn("height<=720", opts["format"])
         self.assertEqual(opts["merge_output_format"], "mp4")
+
+    def test_safe_filename_stem_preserves_korean_and_replaces_unsafe_chars(self):
+        stem = safe_filename_stem('한글 제목 / test: "clip"*?', "fallback")
+
+        self.assertEqual(stem, "한글 제목 _ test_ _clip")
+
+    def test_safe_filename_stem_uses_fallback_when_empty(self):
+        self.assertEqual(safe_filename_stem('////', "video-1"), "video-1")
+
+    def test_quality_label(self):
+        self.assertEqual(quality_label(DownloadJob.Format.MP3, "192"), "mp3-192kbps")
+        self.assertEqual(quality_label(DownloadJob.Format.MP4, "720"), "mp4-720p")
+        self.assertEqual(quality_label(DownloadJob.Format.MP4, BEST_QUALITY), "mp4-best")
+
+    def test_build_display_filename_truncates_to_limit(self):
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            format=DownloadJob.Format.MP3,
+            selected_quality="320",
+        )
+
+        filename = build_display_filename(job, "가" * 300, ".mp3")
+
+        self.assertLessEqual(len(filename), 180)
+        self.assertTrue(filename.endswith(" [mp3-320kbps].mp3"))
+
+    def test_unique_path_adds_suffix_on_collision(self):
+        tmp_dir = Path(self.enterContext(__import__("tempfile").TemporaryDirectory()))
+        existing = tmp_dir / "Sample [mp4-720p].mp4"
+        existing.write_text("x")
+
+        self.assertEqual(unique_path(tmp_dir, existing.name).name, "Sample [mp4-720p] (2).mp4")
+
+    def test_rename_completed_file_uses_safe_display_name(self):
+        tmp_dir = Path(self.enterContext(__import__("tempfile").TemporaryDirectory()))
+        source = tmp_dir / "1-abc.mp3"
+        source.write_text("audio")
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            format=DownloadJob.Format.MP3,
+            selected_quality="192",
+        )
+
+        target = rename_completed_file(job, source, "한글 제목 / sample")
+
+        self.assertFalse(source.exists())
+        self.assertEqual(target.name, "한글 제목 _ sample [mp3-192kbps].mp3")
+        self.assertTrue(target.exists())
 
 
 @override_settings(DISABLE_DOWNLOAD_WORKER=True)
@@ -136,4 +189,3 @@ class ViewTests(TestCase):
         response = self.client.get(reverse("downloader:download_file", args=[downloaded.id]))
 
         self.assertEqual(response.status_code, 404)
-

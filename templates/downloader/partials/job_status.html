@@ -7,14 +7,17 @@
   {% endif %}
 >
   <div class="job-topline">
-    <strong>{{ job.title|default:job.url }}</strong>
-    <span>{{ job.get_format_display }} · {{ job.selected_quality }}{% if job.format == "mp4" and job.selected_quality != "best" %}p{% elif job.format == "mp3" %} kbps{% endif %}</span>
+    <div>
+      <strong>{{ job.title|default:job.url }}</strong>
+      <span>{{ job.get_format_display }} · {{ job.selected_quality }}{% if job.format == "mp4" and job.selected_quality != "best" %}p{% elif job.format == "mp3" %} kbps{% endif %}</span>
+    </div>
+    <span class="status-badge status-{{ job.status }}">{{ job.get_status_display }}</span>
   </div>
   <div class="progress">
     <div style="width: {{ job.progress }}%"></div>
   </div>
   <div class="job-status">
-    <span>{{ job.get_status_display }}</span>
+    <span>{{ job.updated_at|date:"H:i:s" }}</span>
     <span>{{ job.progress }}%</span>
   </div>
   {% if job.status == "completed" and job.downloaded_file %}
@@ -23,4 +26,3 @@
     <p class="error-text">{{ job.error }}</p>
   {% endif %}
 </article>
-

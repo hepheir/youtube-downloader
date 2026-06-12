@@ -6,6 +6,10 @@
     <h1>YouTube Downloader</h1>
     <p>URL을 분석한 뒤 MP3 음질 또는 MP4 화질을 선택해 다운로드합니다.</p>
   </div>
+  <div class="header-stats">
+    <span>{{ files|length }} files</span>
+    <span>{{ jobs|length }} active</span>
+  </div>
 </section>
 
 {% if messages %}
@@ -16,56 +20,92 @@
   </div>
 {% endif %}
 
-<section class="panel">
-  <form
-    hx-post="{% url 'downloader:analyze' %}"
-    hx-target="#download-options"
-    hx-swap="innerHTML"
-    class="url-form"
-  >
-    {% csrf_token %}
-    <label for="url">YouTube URL</label>
-    <div class="url-row">
-      <input id="url" name="url" type="url" placeholder="https://www.youtube.com/watch?v=..." required>
-      <button type="submit">정보 가져오기</button>
+<div class="dashboard">
+  <section class="panel workspace-panel">
+    <div class="section-heading">
+      <div>
+        <span class="eyebrow">Analyze</span>
+        <h2>새 다운로드</h2>
+      </div>
     </div>
-  </form>
-  <div id="download-options" class="options-placeholder">
-    URL을 입력하면 사용 가능한 다운로드 옵션이 표시됩니다.
-  </div>
-</section>
 
-<section id="job-output" class="jobs">
-  {% for job in jobs %}
-    {% include "downloader/partials/job_status.html" with job=job %}
-  {% endfor %}
-</section>
+    <form
+      hx-post="{% url 'downloader:analyze' %}"
+      hx-target="#download-options"
+      hx-swap="innerHTML"
+      hx-indicator="#analyze-indicator"
+      class="url-form"
+    >
+      {% csrf_token %}
+      <label for="url">YouTube URL</label>
+      <div class="url-row">
+        <input id="url" name="url" type="url" placeholder="https://www.youtube.com/watch?v=..." required>
+        <button type="submit">정보 가져오기</button>
+      </div>
+      <div id="analyze-indicator" class="htmx-indicator loading-line">영상 정보를 가져오는 중입니다...</div>
+    </form>
 
-<section class="panel">
-  <div class="section-heading">
-    <h2>보관 파일</h2>
-  </div>
-  {% if files %}
-    <div class="file-list">
-      {% for file in files %}
-        <article class="file-row">
-          <div>
-            <strong>{{ file.title }}</strong>
-            <span>{{ file.get_format_display }} · {{ file.quality }} · {{ file.size|filesizeformat }}</span>
-          </div>
-          <div class="file-actions">
-            <a class="button secondary" href="{% url 'downloader:download_file' file.id %}">다운로드</a>
-            <form method="post" action="{% url 'downloader:delete_file' file.id %}">
-              {% csrf_token %}
-              <button class="danger" type="submit">삭제</button>
-            </form>
-          </div>
-        </article>
-      {% endfor %}
+    <div id="download-options" class="options-placeholder">
+      <div class="empty-state compact">
+        <strong>분석 대기 중</strong>
+        <span>URL을 입력하면 썸네일, 제목, MP4 해상도와 다운로드 옵션이 표시됩니다.</span>
+      </div>
     </div>
-  {% else %}
-    <p class="muted">아직 보관된 파일이 없습니다.</p>
-  {% endif %}
-</section>
+  </section>
+
+  <aside class="side-stack">
+    <section class="panel">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">Queue</span>
+          <h2>최근 작업</h2>
+        </div>
+      </div>
+      <div id="job-output" class="jobs">
+        {% for job in jobs %}
+          {% include "downloader/partials/job_status.html" with job=job %}
+        {% empty %}
+          <div class="empty-state">
+            <strong>진행 중인 작업 없음</strong>
+            <span>다운로드를 시작하면 이곳에서 진행률을 확인할 수 있습니다.</span>
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">Library</span>
+          <h2>보관 파일</h2>
+        </div>
+      </div>
+      {% if files %}
+        <div class="file-list">
+          {% for file in files %}
+            <article class="file-row">
+              <div class="file-main">
+                <strong>{{ file.filename }}</strong>
+                <span>{{ file.title }}</span>
+                <small>{{ file.get_format_display }} · {{ file.quality }} · {{ file.size|filesizeformat }} · {{ file.created_at|date:"Y-m-d H:i" }}</small>
+              </div>
+              <div class="file-actions">
+                <a class="button secondary" href="{% url 'downloader:download_file' file.id %}">다운로드</a>
+                <form method="post" action="{% url 'downloader:delete_file' file.id %}">
+                  {% csrf_token %}
+                  <button class="danger" type="submit">삭제</button>
+                </form>
+              </div>
+            </article>
+          {% endfor %}
+        </div>
+      {% else %}
+        <div class="empty-state">
+          <strong>보관된 파일 없음</strong>
+          <span>완료된 MP3/MP4 파일은 Docker volume에 보관되고 이 목록에 표시됩니다.</span>
+        </div>
+      {% endif %}
+    </section>
+  </aside>
+</div>
 {% endblock %}
-

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import queue
+import re
 import threading
 from urllib.parse import urlparse
 
@@ -15,6 +16,7 @@ MP3_QUALITIES = ("128", "192", "320")
 DEFAULT_MP3_QUALITY = "192"
 BEST_QUALITY = "best"
 DEFAULT_MP4_HEIGHT = 720
+MAX_FILENAME_LENGTH = 180
 
 _job_queue: queue.Queue[int] = queue.Queue()
 _worker_started = False
@@ -133,6 +135,59 @@ def build_ytdlp_options(job: DownloadJob) -> dict:
     return opts
 
 
+def quality_label(media_format: str, quality: str) -> str:
+    if media_format == DownloadJob.Format.MP3:
+        selected = quality if quality in MP3_QUALITIES else DEFAULT_MP3_QUALITY
+        return f"mp3-{selected}kbps"
+    if quality == BEST_QUALITY:
+        return "mp4-best"
+    return f"mp4-{int(quality)}p"
+
+
+def safe_filename_stem(title: str, fallback: str) -> str:
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', "_", title or "")
+    stem = re.sub(r"\s+", " ", stem).strip(" .")
+    stem = re.sub(r"_+", "_", stem).strip(" ._")
+    return stem or fallback
+
+
+def build_display_filename(job: DownloadJob, title: str, extension: str) -> str:
+    ext = extension.lower().lstrip(".") or job.format
+    suffix = f" [{quality_label(job.format, job.selected_quality)}]"
+    fallback = f"video-{job.id}"
+    max_stem_length = MAX_FILENAME_LENGTH - len(suffix) - len(ext) - 1
+    stem = safe_filename_stem(title, fallback)
+    if len(stem) > max_stem_length:
+        stem = stem[:max_stem_length].rstrip(" .")
+    return f"{stem}{suffix}.{ext}"
+
+
+def unique_path(directory: Path, filename: str) -> Path:
+    candidate = directory / filename
+    if not candidate.exists():
+        return candidate
+
+    stem = candidate.stem
+    suffix = candidate.suffix
+    for index in range(2, 1000):
+        extra = f" ({index})"
+        max_stem_length = MAX_FILENAME_LENGTH - len(extra) - len(suffix)
+        truncated = stem[:max_stem_length].rstrip(" .")
+        candidate = directory / f"{truncated}{extra}{suffix}"
+        if not candidate.exists():
+            return candidate
+    raise DownloadError("사용 가능한 파일명을 만들 수 없습니다.")
+
+
+def rename_completed_file(job: DownloadJob, source: Path, title: str) -> Path:
+    filename = build_display_filename(job, title, source.suffix)
+    target = unique_path(source.parent, filename)
+    if source == target:
+        return source
+    source.rename(target)
+    return target
+
+
 def create_job(url: str, media_format: str, quality: str) -> DownloadJob:
     cleaned = validate_public_url(url)
     if media_format not in DownloadJob.Format.values:
@@ -210,11 +265,12 @@ def _run_job(job_id: int) -> None:
             info = ydl.extract_info(job.url, download=True)
             sanitized = ydl.sanitize_info(info)
 
-        final_file = _find_final_file(job)
-        if not final_file:
+        downloaded_file = _find_final_file(job)
+        if not downloaded_file:
             raise DownloadError("완료된 파일을 찾을 수 없습니다.")
 
-        title = sanitized.get("title") or job.title or final_file.stem
+        title = sanitized.get("title") or job.title or downloaded_file.stem
+        final_file = rename_completed_file(job, downloaded_file, title)
         DownloadedFile.objects.update_or_create(
             job_id=job_id,
             defaults={

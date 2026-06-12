@@ -3,10 +3,18 @@
     <img src="{{ video.thumbnail }}" alt="">
   {% endif %}
   <div>
+    <span class="eyebrow">Video</span>
     <h2>{{ video.title|default:"제목 없음" }}</h2>
-    {% if video.duration %}
-      <p>{{ video.duration }}초</p>
-    {% endif %}
+    <p>
+      {% if video.duration %}{{ video.duration }}초 · {% endif %}
+      MP4 {{ video.available_mp4_heights|length }}개 해상도
+    </p>
+    <div class="resolution-list">
+      <span>최고화질</span>
+      {% for height in video.available_mp4_heights %}
+        <span>{{ height }}p</span>
+      {% endfor %}
+    </div>
   </div>
 </div>
 
@@ -19,46 +27,46 @@
   {% csrf_token %}
   <input type="hidden" name="url" value="{{ video.url }}">
 
-  <fieldset>
+  <fieldset class="segmented-control">
     <legend>포맷</legend>
     <label class="choice">
       <input type="radio" name="format" value="mp3" checked data-format-toggle="mp3">
-      MP3
+      <span>MP3</span>
     </label>
     <label class="choice">
       <input type="radio" name="format" value="mp4" data-format-toggle="mp4">
-      MP4
+      <span>MP4</span>
     </label>
   </fieldset>
 
   <div class="quality-groups">
-    <fieldset id="mp3-quality">
+    <fieldset id="mp3-quality" class="chip-group">
       <legend>MP3 음질</legend>
       {% for quality in mp3_qualities %}
         <label class="choice">
           <input type="radio" name="quality_mp3" value="{{ quality }}" {% if quality == default_mp3_quality %}checked{% endif %}>
-          {{ quality }} kbps
+          <span>{{ quality }} kbps</span>
         </label>
       {% endfor %}
     </fieldset>
 
-    <fieldset id="mp4-quality" hidden>
+    <fieldset id="mp4-quality" class="chip-group" hidden>
       <legend>MP4 화질</legend>
       <label class="choice">
         <input type="radio" name="quality_mp4" value="{{ best_quality }}" {% if default_mp4_quality == best_quality %}checked{% endif %}>
-        최고화질
+        <span>최고화질</span>
       </label>
       {% for height in video.available_mp4_heights %}
         <label class="choice">
           <input type="radio" name="quality_mp4" value="{{ height }}" {% if default_mp4_quality == height|stringformat:"s" %}checked{% endif %}>
-          {{ height }}p
+          <span>{{ height }}p</span>
         </label>
       {% endfor %}
     </fieldset>
   </div>
 
   <input id="selected-quality" type="hidden" name="quality" value="{{ default_mp3_quality }}">
-  <button type="submit">다운로드 시작</button>
+  <button class="wide-action" type="submit">다운로드 시작</button>
 </form>
 
 <script>
