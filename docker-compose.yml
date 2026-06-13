@@ -2,18 +2,13 @@ services:
   app:
     build: .
     ports:
-      - "${APP_PORT:-8000}:8000"
+      - "${APP_PORT:-80}:8000"
     environment:
       DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:-change-me}"
       DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,0.0.0.0}"
       SQLITE_PATH: /app/data/db.sqlite3
       DOWNLOADS_ROOT: /app/downloads
     volumes:
-      - app-data:/app/data
-      - downloads:/app/downloads
+      - ./data:/app/data
+      - ./downloads:/app/downloads
     restart: unless-stopped
-
-volumes:
-  app-data:
-  downloads:
-
