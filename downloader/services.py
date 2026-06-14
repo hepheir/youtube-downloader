@@ -195,7 +195,14 @@ def build_live_ytdlp_command(job: DownloadJob) -> list[str]:
     if job.live_mode == DownloadJob.LiveMode.WAIT_START:
         command.extend(["--wait-for-video", "30-60"])
     elif job.live_mode == DownloadJob.LiveMode.FROM_START:
-        command.append("--live-from-start")
+        command.extend(
+            [
+                "--hls-prefer-native",
+                "--concurrent-fragments",
+                str(settings.LIVE_CONCURRENT_FRAGMENTS),
+                "--live-from-start",
+            ]
+        )
     elif job.live_mode == DownloadJob.LiveMode.REWIND_MINUTES:
         seconds = int(job.rewind_minutes or 0) * 60
         command.extend(["--download-sections", f"*-{seconds}-999999"])
@@ -416,9 +423,16 @@ def _run_job(job_id: int) -> None:
 
 def _run_live_job(job_id: int) -> None:
     job = DownloadJob.objects.get(pk=job_id)
-    _update_job(job_id, status=DownloadJob.Status.RUNNING, progress=5, error="")
+    _update_job(job_id, status=DownloadJob.Status.RUNNING, progress=5, error="", live_recorded_seconds=None)
     command = build_live_ytdlp_command(job)
     log_path = Path(settings.DOWNLOADS_ROOT) / f"{job.id}-live.log"
+    monitor_stop = threading.Event()
+    monitor_thread = threading.Thread(
+        target=_monitor_live_recording_duration,
+        args=(job_id, monitor_stop),
+        name=f"live-duration-monitor-{job_id}",
+        daemon=True,
+    )
 
     try:
         with log_path.open("w", encoding="utf-8") as log_file:
@@ -431,8 +445,11 @@ def _run_live_job(job_id: int) -> None:
             )
             with _live_processes_lock:
                 _live_processes[job_id] = process
+            monitor_thread.start()
             return_code = process.wait()
 
+        monitor_stop.set()
+        monitor_thread.join(timeout=2)
         with _live_processes_lock:
             _live_processes.pop(job_id, None)
 
@@ -447,6 +464,9 @@ def _run_live_job(job_id: int) -> None:
         _update_job(job_id, status=DownloadJob.Status.POSTPROCESSING, progress=96)
         _finalize_downloaded_file(job_id, DownloadJob.Status.COMPLETED)
     except Exception as exc:
+        monitor_stop.set()
+        if monitor_thread.is_alive():
+            monitor_thread.join(timeout=2)
         with _live_processes_lock:
             _live_processes.pop(job_id, None)
         DownloadJob.objects.filter(pk=job_id).update(status=DownloadJob.Status.FAILED, error=str(exc))
@@ -459,6 +479,7 @@ def _finalize_downloaded_file(job_id: int, final_status: str) -> None:
         raise DownloadError("완료된 파일을 찾을 수 없습니다.")
 
     final_file = rename_completed_file(job, downloaded_file, job.title or downloaded_file.stem)
+    duration = read_media_duration_seconds(final_file)
     DownloadedFile.objects.update_or_create(
         job_id=job_id,
         defaults={
@@ -470,7 +491,77 @@ def _finalize_downloaded_file(job_id: int, final_status: str) -> None:
             "size": final_file.stat().st_size,
         },
     )
-    DownloadJob.objects.filter(pk=job_id).update(status=final_status, progress=100, error="")
+    update_fields = {"status": final_status, "progress": 100, "error": ""}
+    if duration is not None:
+        update_fields["live_recorded_seconds"] = duration
+    DownloadJob.objects.filter(pk=job_id).update(**update_fields)
+
+
+def _monitor_live_recording_duration(job_id: int, stop_event: threading.Event) -> None:
+    while not stop_event.wait(2):
+        job = DownloadJob.objects.filter(pk=job_id).first()
+        if not job or job.status not in {DownloadJob.Status.RUNNING, DownloadJob.Status.STOPPING}:
+            return
+        candidate = _find_live_recording_file(job)
+        if not candidate:
+            continue
+        duration = read_media_duration_seconds(candidate)
+        if duration is not None:
+            _update_job(job_id, live_recorded_seconds=duration)
+
+
+def read_media_duration_seconds(path: Path) -> int | None:
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if result.returncode != 0:
+        return None
+    output = result.stdout.strip()
+    if not output or output.upper() == "N/A":
+        return None
+    try:
+        duration = float(output)
+    except ValueError:
+        return None
+    if duration < 0:
+        return None
+    return int(duration)
+
+
+def _find_live_recording_file(job: DownloadJob) -> Path | None:
+    output_dir = Path(settings.DOWNLOADS_ROOT)
+    candidates = [
+        candidate
+        for candidate in output_dir.glob(f"{job.id}-*")
+        if candidate.is_file() and _is_media_candidate(candidate)
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: (path.stat().st_size, path.stat().st_mtime))
+
+
+def _is_media_candidate(path: Path) -> bool:
+    name = path.name.lower()
+    if name.endswith((".log", ".ytdl", ".json", ".jpg", ".webp")):
+        return False
+    return name.endswith((".mp4", ".mp4.part", ".ts", ".ts.part", ".m4s", ".m4s.part", ".part"))
 
 
 def _request_process_stop(process: subprocess.Popen) -> None:

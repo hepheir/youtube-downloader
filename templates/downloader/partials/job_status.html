@@ -1,3 +1,5 @@
+{% load duration_filters %}
+
 <article
   class="job-card"
   {% if job.status == "queued" or job.status == "running" or job.status == "postprocessing" or job.status == "stopping" %}
@@ -24,10 +26,16 @@
   </div>
   <div class="job-status">
     <span>{{ job.updated_at|date:"H:i:s" }}</span>
-    {% if job.job_type == "live" and job.status == "running" %}
+    {% if job.job_type == "live" and job.status == "running" and job.live_recorded_seconds != None %}
+      <span>녹화 길이 {{ job.live_recorded_seconds|duration_label }}</span>
+    {% elif job.job_type == "live" and job.status == "running" %}
       <span>녹화 중</span>
     {% elif job.job_type == "live" and job.status == "stopping" %}
-      <span>중지 처리 중</span>
+      {% if job.live_recorded_seconds != None %}
+        <span>녹화 길이 {{ job.live_recorded_seconds|duration_label }}</span>
+      {% else %}
+        <span>중지 처리 중</span>
+      {% endif %}
     {% else %}
       <span>{{ job.progress }}%</span>
     {% endif %}

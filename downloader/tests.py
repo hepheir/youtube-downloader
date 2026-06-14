@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 from unittest.mock import patch
 
 from django.test import TestCase, override_settings
@@ -8,6 +9,7 @@ from .models import DownloadJob, DownloadedFile, VideoInfo
 from .services import (
     BEST_QUALITY,
     DEFAULT_MP3_QUALITY,
+    _find_live_recording_file,
     build_live_ytdlp_command,
     build_display_filename,
     build_ytdlp_options,
@@ -18,11 +20,13 @@ from .services import (
     is_upcoming_live,
     quality_label,
     rename_completed_file,
+    read_media_duration_seconds,
     safe_filename_stem,
     stop_live_job,
     unique_path,
     validate_public_url,
 )
+from .templatetags.duration_filters import duration_label
 
 
 @override_settings(DISABLE_DOWNLOAD_WORKER=True)
@@ -119,6 +123,37 @@ class ServiceTests(TestCase):
         self.assertIn("--hls-use-mpegts", command)
         self.assertIn("height<=720", " ".join(command))
 
+    def test_build_live_ytdlp_command_for_from_start_uses_native_concurrent_fragments(self):
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            job_type=DownloadJob.JobType.LIVE,
+            format=DownloadJob.Format.MP4,
+            selected_quality="720",
+            live_mode=DownloadJob.LiveMode.FROM_START,
+        )
+
+        command = build_live_ytdlp_command(job)
+
+        self.assertIn("--live-from-start", command)
+        self.assertIn("--hls-prefer-native", command)
+        self.assertIn("--concurrent-fragments", command)
+        self.assertIn("8", command)
+
+    @override_settings(LIVE_CONCURRENT_FRAGMENTS=4)
+    def test_build_live_ytdlp_command_for_from_start_uses_configured_fragment_count(self):
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            job_type=DownloadJob.JobType.LIVE,
+            format=DownloadJob.Format.MP4,
+            selected_quality="720",
+            live_mode=DownloadJob.LiveMode.FROM_START,
+        )
+
+        command = build_live_ytdlp_command(job)
+        fragment_flag_index = command.index("--concurrent-fragments")
+
+        self.assertEqual(command[fragment_flag_index + 1], "4")
+
     def test_build_live_ytdlp_command_for_rewind_minutes(self):
         job = DownloadJob.objects.create(
             url="https://example.com/watch?v=1",
@@ -133,6 +168,8 @@ class ServiceTests(TestCase):
 
         self.assertIn("--download-sections", command)
         self.assertIn("*-600-999999", command)
+        self.assertNotIn("--hls-prefer-native", command)
+        self.assertNotIn("--concurrent-fragments", command)
 
     def test_live_status_helpers_read_metadata(self):
         active = VideoInfo(raw_metadata={"is_live": True, "live_status": "is_live"})
@@ -155,6 +192,40 @@ class ServiceTests(TestCase):
 
         self.assertEqual(stopped.status, DownloadJob.Status.STOPPING)
         self.assertIsNotNone(stopped.stop_requested_at)
+
+    def test_duration_label_formats_minutes_and_hours(self):
+        self.assertEqual(duration_label(65), "01:05")
+        self.assertEqual(duration_label(3661), "01:01:01")
+        self.assertEqual(duration_label(None), "")
+
+    def test_read_media_duration_seconds_returns_none_on_ffprobe_failure(self):
+        result = subprocess.CompletedProcess(args=["ffprobe"], returncode=1, stdout="", stderr="error")
+        with patch("downloader.services.subprocess.run", return_value=result):
+            duration = read_media_duration_seconds(Path("/tmp/missing.mp4"))
+
+        self.assertIsNone(duration)
+
+    def test_read_media_duration_seconds_parses_ffprobe_output(self):
+        result = subprocess.CompletedProcess(args=["ffprobe"], returncode=0, stdout="123.646244\n", stderr="")
+        with patch("downloader.services.subprocess.run", return_value=result):
+            duration = read_media_duration_seconds(Path("/tmp/sample.mp4"))
+
+        self.assertEqual(duration, 123)
+
+    def test_find_live_recording_file_ignores_logs(self):
+        tmp_dir = Path(self.enterContext(__import__("tempfile").TemporaryDirectory()))
+        self.enterContext(override_settings(DOWNLOADS_ROOT=tmp_dir))
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            job_type=DownloadJob.JobType.LIVE,
+            format=DownloadJob.Format.MP4,
+            selected_quality="720",
+        )
+        (tmp_dir / f"{job.id}-live.log").write_text("log")
+        media = tmp_dir / f"{job.id}-abc.mp4.part"
+        media.write_text("media")
+
+        self.assertEqual(_find_live_recording_file(job), media)
 
     def test_safe_filename_stem_preserves_korean_and_replaces_unsafe_chars(self):
         stem = safe_filename_stem('한글 제목 / test: "clip"*?', "fallback")
@@ -303,6 +374,24 @@ class ViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "여기까지만 저장")
+
+    def test_job_status_fragment_renders_live_recorded_duration(self):
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            title="Live Sample",
+            job_type=DownloadJob.JobType.LIVE,
+            format=DownloadJob.Format.MP4,
+            selected_quality="720",
+            live_mode=DownloadJob.LiveMode.FROM_NOW,
+            status=DownloadJob.Status.RUNNING,
+            progress=5,
+            live_recorded_seconds=65,
+        )
+
+        response = self.client.get(reverse("downloader:job_status", args=[job.id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "녹화 길이 01:05")
 
     def test_download_file_404s_when_missing_on_disk(self):
         job = DownloadJob.objects.create(

@@ -80,3 +80,4 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 DOWNLOADS_ROOT = Path(os.environ.get("DOWNLOADS_ROOT", BASE_DIR / "downloads")).resolve()
 MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", "1"))
+LIVE_CONCURRENT_FRAGMENTS = int(os.environ.get("LIVE_CONCURRENT_FRAGMENTS", "8"))
