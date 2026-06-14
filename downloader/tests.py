@@ -8,19 +8,24 @@ from .models import DownloadJob, DownloadedFile, VideoInfo
 from .services import (
     BEST_QUALITY,
     DEFAULT_MP3_QUALITY,
+    build_live_ytdlp_command,
     build_display_filename,
     build_ytdlp_options,
     create_job,
     default_mp4_quality,
     extract_mp4_heights,
+    is_active_live,
+    is_upcoming_live,
     quality_label,
     rename_completed_file,
     safe_filename_stem,
+    stop_live_job,
     unique_path,
     validate_public_url,
 )
 
 
+@override_settings(DISABLE_DOWNLOAD_WORKER=True)
 class ServiceTests(TestCase):
     def test_validate_public_url_rejects_non_http_urls(self):
         with self.assertRaises(ValueError):
@@ -50,6 +55,28 @@ class ServiceTests(TestCase):
 
         self.assertEqual(job.selected_quality, DEFAULT_MP3_QUALITY)
         self.assertEqual(job.status, DownloadJob.Status.QUEUED)
+        self.assertEqual(job.job_type, DownloadJob.JobType.VIDEO)
+
+    def test_create_live_job_rejects_mp3(self):
+        with self.assertRaisesMessage(ValueError, "라이브 스트리밍은 MP4 녹화만 지원합니다."):
+            create_job(
+                "https://example.com/watch?v=1",
+                DownloadJob.Format.MP3,
+                "192",
+                job_type=DownloadJob.JobType.LIVE,
+                live_mode=DownloadJob.LiveMode.FROM_NOW,
+            )
+
+    def test_create_live_job_requires_positive_rewind_minutes(self):
+        with self.assertRaisesMessage(ValueError, "1분 이상"):
+            create_job(
+                "https://example.com/watch?v=1",
+                DownloadJob.Format.MP4,
+                "720",
+                job_type=DownloadJob.JobType.LIVE,
+                live_mode=DownloadJob.LiveMode.REWIND_MINUTES,
+                rewind_minutes="0",
+            )
 
     def test_build_mp3_ytdlp_options(self):
         job = DownloadJob.objects.create(
@@ -75,6 +102,59 @@ class ServiceTests(TestCase):
 
         self.assertIn("height<=720", opts["format"])
         self.assertEqual(opts["merge_output_format"], "mp4")
+
+    def test_build_live_ytdlp_command_for_waiting_live(self):
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            job_type=DownloadJob.JobType.LIVE,
+            format=DownloadJob.Format.MP4,
+            selected_quality="720",
+            live_mode=DownloadJob.LiveMode.WAIT_START,
+        )
+
+        command = build_live_ytdlp_command(job)
+
+        self.assertIn("--wait-for-video", command)
+        self.assertIn("30-60", command)
+        self.assertIn("--hls-use-mpegts", command)
+        self.assertIn("height<=720", " ".join(command))
+
+    def test_build_live_ytdlp_command_for_rewind_minutes(self):
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            job_type=DownloadJob.JobType.LIVE,
+            format=DownloadJob.Format.MP4,
+            selected_quality="best",
+            live_mode=DownloadJob.LiveMode.REWIND_MINUTES,
+            rewind_minutes=10,
+        )
+
+        command = build_live_ytdlp_command(job)
+
+        self.assertIn("--download-sections", command)
+        self.assertIn("*-600:inf", command)
+
+    def test_live_status_helpers_read_metadata(self):
+        active = VideoInfo(raw_metadata={"is_live": True, "live_status": "is_live"})
+        upcoming = VideoInfo(raw_metadata={"live_status": "is_upcoming"})
+
+        self.assertTrue(is_active_live(active))
+        self.assertTrue(is_upcoming_live(upcoming))
+
+    def test_stop_live_job_marks_running_job_stopping(self):
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            job_type=DownloadJob.JobType.LIVE,
+            format=DownloadJob.Format.MP4,
+            selected_quality="720",
+            live_mode=DownloadJob.LiveMode.FROM_NOW,
+            status=DownloadJob.Status.RUNNING,
+        )
+
+        stopped = stop_live_job(job.id)
+
+        self.assertEqual(stopped.status, DownloadJob.Status.STOPPING)
+        self.assertIsNotNone(stopped.stop_requested_at)
 
     def test_safe_filename_stem_preserves_korean_and_replaces_unsafe_chars(self):
         stem = safe_filename_stem('한글 제목 / test: "clip"*?', "fallback")
@@ -146,6 +226,36 @@ class ViewTests(TestCase):
         self.assertContains(response, "720p")
         self.assertContains(response, "192 kbps")
 
+    def test_analyze_renders_active_live_recording_options(self):
+        video = VideoInfo(
+            url="https://example.com/watch?v=1",
+            title="Live Sample",
+            available_mp4_heights=[720, 1080],
+            raw_metadata={"is_live": True, "live_status": "is_live"},
+        )
+        with patch("downloader.views.analyze_video", return_value=video):
+            response = self.client.post(reverse("downloader:analyze"), {"url": video.url})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "라이브 녹화 시작")
+        self.assertContains(response, "현재부터")
+        self.assertContains(response, "몇 분 전부터")
+        self.assertNotContains(response, "192 kbps")
+
+    def test_analyze_renders_upcoming_live_wait_option(self):
+        video = VideoInfo(
+            url="https://example.com/watch?v=1",
+            title="Upcoming Live",
+            available_mp4_heights=[720],
+            raw_metadata={"live_status": "is_upcoming"},
+        )
+        with patch("downloader.views.analyze_video", return_value=video):
+            response = self.client.post(reverse("downloader:analyze"), {"url": video.url})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "시작할 때까지 대기")
+        self.assertNotContains(response, "현재부터")
+
     def test_job_status_fragment_renders_completed_download_link(self):
         job = DownloadJob.objects.create(
             url="https://example.com/watch?v=1",
@@ -169,6 +279,23 @@ class ViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "파일 다운로드")
+
+    def test_job_status_fragment_renders_live_stop_button(self):
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            title="Live Sample",
+            job_type=DownloadJob.JobType.LIVE,
+            format=DownloadJob.Format.MP4,
+            selected_quality="720",
+            live_mode=DownloadJob.LiveMode.FROM_NOW,
+            status=DownloadJob.Status.RUNNING,
+            progress=5,
+        )
+
+        response = self.client.get(reverse("downloader:job_status", args=[job.id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "여기까지만 저장")
 
     def test_download_file_404s_when_missing_on_disk(self):
         job = DownloadJob.objects.create(

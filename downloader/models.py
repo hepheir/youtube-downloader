@@ -19,24 +19,40 @@ class VideoInfo(models.Model):
 
 
 class DownloadJob(models.Model):
+    class JobType(models.TextChoices):
+        VIDEO = "video", "Video"
+        LIVE = "live", "Live"
+
     class Format(models.TextChoices):
         MP3 = "mp3", "MP3"
         MP4 = "mp4", "MP4"
+
+    class LiveMode(models.TextChoices):
+        FROM_NOW = "from_now", "From now"
+        WAIT_START = "wait_start", "Wait for start"
+        FROM_START = "from_start", "From start"
+        REWIND_MINUTES = "rewind_minutes", "Rewind minutes"
 
     class Status(models.TextChoices):
         QUEUED = "queued", "Queued"
         RUNNING = "running", "Running"
         POSTPROCESSING = "postprocessing", "Postprocessing"
         COMPLETED = "completed", "Completed"
+        STOPPING = "stopping", "Stopping"
+        STOPPED = "stopped", "Stopped"
         FAILED = "failed", "Failed"
 
     url = models.URLField()
     title = models.CharField(max_length=500, blank=True)
+    job_type = models.CharField(max_length=10, choices=JobType.choices, default=JobType.VIDEO)
     format = models.CharField(max_length=10, choices=Format.choices)
     selected_quality = models.CharField(max_length=20)
+    live_mode = models.CharField(max_length=20, choices=LiveMode.choices, blank=True)
+    rewind_minutes = models.PositiveIntegerField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
     progress = models.PositiveSmallIntegerField(default=0)
     error = models.TextField(blank=True)
+    stop_requested_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -62,4 +78,3 @@ class DownloadedFile(models.Model):
 
     def __str__(self):
         return self.filename
-

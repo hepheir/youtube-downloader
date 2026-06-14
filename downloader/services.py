@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import queue
 import re
+import signal
+import subprocess
+import sys
 import threading
+import time
 from urllib.parse import urlparse
 
 from django.conf import settings
 from django.db import close_old_connections
+from django.utils import timezone
 
 from .models import DownloadJob, DownloadedFile, VideoInfo
 
@@ -21,6 +27,8 @@ MAX_FILENAME_LENGTH = 180
 _job_queue: queue.Queue[int] = queue.Queue()
 _worker_started = False
 _worker_lock = threading.Lock()
+_live_processes: dict[int, subprocess.Popen] = {}
+_live_processes_lock = threading.Lock()
 
 
 class DownloadError(Exception):
@@ -53,6 +61,26 @@ def default_mp4_quality(heights: list[int]) -> str:
     return str(min(heights))
 
 
+def is_active_live(video: VideoInfo) -> bool:
+    metadata = video.raw_metadata or {}
+    return bool(metadata.get("is_live")) or metadata.get("live_status") == "is_live"
+
+
+def is_upcoming_live(video: VideoInfo) -> bool:
+    metadata = video.raw_metadata or {}
+    return metadata.get("live_status") == "is_upcoming"
+
+
+def live_status_label(video: VideoInfo) -> str:
+    if is_active_live(video):
+        return "진행 중인 라이브"
+    if is_upcoming_live(video):
+        return "예정된 라이브"
+    if (video.raw_metadata or {}).get("was_live"):
+        return "종료된 라이브 아카이브"
+    return "일반 영상"
+
+
 def analyze_video(url: str) -> VideoInfo:
     import yt_dlp
 
@@ -73,6 +101,11 @@ def analyze_video(url: str) -> VideoInfo:
         "extractor": sanitized.get("extractor"),
         "webpage_url": sanitized.get("webpage_url"),
         "uploader": sanitized.get("uploader"),
+        "is_live": sanitized.get("is_live"),
+        "live_status": sanitized.get("live_status"),
+        "release_timestamp": sanitized.get("release_timestamp"),
+        "was_live": sanitized.get("was_live"),
+        "availability": sanitized.get("availability"),
     }
     video, _ = VideoInfo.objects.update_or_create(
         url=cleaned,
@@ -85,6 +118,18 @@ def analyze_video(url: str) -> VideoInfo:
         },
     )
     return video
+
+
+def _mp4_format_selector(quality: str) -> str:
+    if quality == BEST_QUALITY:
+        return "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best"
+
+    height = int(quality)
+    return (
+        f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
+        f"bv*[height<={height}]+ba/"
+        f"b[height<={height}]/best"
+    )
 
 
 def build_ytdlp_options(job: DownloadJob) -> dict:
@@ -117,22 +162,46 @@ def build_ytdlp_options(job: DownloadJob) -> dict:
         )
         return opts
 
-    if job.selected_quality == BEST_QUALITY:
-        format_selector = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best"
-    else:
-        height = int(job.selected_quality)
-        format_selector = (
-            f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
-            f"bv*[height<={height}]+ba/"
-            f"b[height<={height}]/best"
-        )
     opts.update(
         {
-            "format": format_selector,
+            "format": _mp4_format_selector(job.selected_quality),
             "merge_output_format": "mp4",
         }
     )
     return opts
+
+
+def build_live_ytdlp_command(job: DownloadJob) -> list[str]:
+    output_dir = Path(settings.DOWNLOADS_ROOT)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    outtmpl = str(output_dir / f"{job.id}-%(id)s.%(ext)s")
+    command = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--no-playlist",
+        "--quiet",
+        "--no-warnings",
+        "--newline",
+        "--format",
+        _mp4_format_selector(job.selected_quality),
+        "--merge-output-format",
+        "mp4",
+        "--hls-use-mpegts",
+        "--output",
+        outtmpl,
+    ]
+
+    if job.live_mode == DownloadJob.LiveMode.WAIT_START:
+        command.extend(["--wait-for-video", "30-60"])
+    elif job.live_mode == DownloadJob.LiveMode.FROM_START:
+        command.append("--live-from-start")
+    elif job.live_mode == DownloadJob.LiveMode.REWIND_MINUTES:
+        seconds = int(job.rewind_minutes or 0) * 60
+        command.extend(["--download-sections", f"*-{seconds}:inf"])
+
+    command.append(job.url)
+    return command
 
 
 def quality_label(media_format: str, quality: str) -> str:
@@ -188,10 +257,21 @@ def rename_completed_file(job: DownloadJob, source: Path, title: str) -> Path:
     return target
 
 
-def create_job(url: str, media_format: str, quality: str) -> DownloadJob:
+def create_job(
+    url: str,
+    media_format: str,
+    quality: str,
+    job_type: str = DownloadJob.JobType.VIDEO,
+    live_mode: str = "",
+    rewind_minutes: str | int | None = None,
+) -> DownloadJob:
     cleaned = validate_public_url(url)
+    if job_type not in DownloadJob.JobType.values:
+        raise ValueError("지원하지 않는 작업 유형입니다.")
     if media_format not in DownloadJob.Format.values:
         raise ValueError("지원하지 않는 포맷입니다.")
+    if job_type == DownloadJob.JobType.LIVE and media_format != DownloadJob.Format.MP4:
+        raise ValueError("라이브 스트리밍은 MP4 녹화만 지원합니다.")
 
     if media_format == DownloadJob.Format.MP3:
         quality = quality if quality in MP3_QUALITIES else DEFAULT_MP3_QUALITY
@@ -204,14 +284,48 @@ def create_job(url: str, media_format: str, quality: str) -> DownloadJob:
             raise ValueError("지원하지 않는 MP4 화질입니다.")
         quality = str(parsed_quality)
 
+    parsed_rewind_minutes = None
+    if job_type == DownloadJob.JobType.LIVE:
+        if live_mode not in DownloadJob.LiveMode.values:
+            raise ValueError("지원하지 않는 라이브 녹화 방식입니다.")
+        if live_mode == DownloadJob.LiveMode.REWIND_MINUTES:
+            try:
+                parsed_rewind_minutes = int(rewind_minutes or 0)
+            except (TypeError, ValueError):
+                raise ValueError("몇 분 전부터 녹화할지 숫자로 입력해 주세요.") from None
+            if parsed_rewind_minutes <= 0:
+                raise ValueError("몇 분 전부터 녹화할지 1분 이상으로 입력해 주세요.")
+    else:
+        live_mode = ""
+
     title = VideoInfo.objects.filter(url=cleaned).values_list("title", flat=True).first() or ""
     job = DownloadJob.objects.create(
         url=cleaned,
         title=title,
+        job_type=job_type,
         format=media_format,
         selected_quality=quality,
+        live_mode=live_mode,
+        rewind_minutes=parsed_rewind_minutes,
     )
     enqueue_job(job.id)
+    return job
+
+
+def stop_live_job(job_id: int) -> DownloadJob:
+    job = DownloadJob.objects.get(pk=job_id)
+    if job.job_type != DownloadJob.JobType.LIVE:
+        raise ValueError("라이브 녹화 작업만 중지할 수 있습니다.")
+    if job.status not in {DownloadJob.Status.RUNNING, DownloadJob.Status.STOPPING}:
+        raise ValueError("실행 중인 라이브 녹화만 중지할 수 있습니다.")
+
+    now = timezone.now()
+    DownloadJob.objects.filter(pk=job_id).update(status=DownloadJob.Status.STOPPING, stop_requested_at=now)
+    with _live_processes_lock:
+        process = _live_processes.get(job_id)
+    if process and process.poll() is None:
+        _request_process_stop(process)
+    job.refresh_from_db()
     return job
 
 
@@ -238,6 +352,7 @@ def recover_interrupted_jobs() -> None:
             DownloadJob.Status.QUEUED,
             DownloadJob.Status.RUNNING,
             DownloadJob.Status.POSTPROCESSING,
+            DownloadJob.Status.STOPPING,
         ]
     ).update(status=DownloadJob.Status.FAILED, error="서버 재시작으로 작업이 중단되었습니다.")
 
@@ -254,9 +369,13 @@ def _worker_loop() -> None:
 
 
 def _run_job(job_id: int) -> None:
+    job = DownloadJob.objects.get(pk=job_id)
+    if job.job_type == DownloadJob.JobType.LIVE:
+        _run_live_job(job_id)
+        return
+
     import yt_dlp
 
-    job = DownloadJob.objects.get(pk=job_id)
     _update_job(job_id, status=DownloadJob.Status.RUNNING, progress=1, error="")
 
     try:
@@ -293,6 +412,91 @@ def _run_job(job_id: int) -> None:
             status=DownloadJob.Status.FAILED,
             error=str(exc),
         )
+
+
+def _run_live_job(job_id: int) -> None:
+    job = DownloadJob.objects.get(pk=job_id)
+    _update_job(job_id, status=DownloadJob.Status.RUNNING, progress=5, error="")
+    command = build_live_ytdlp_command(job)
+    log_path = Path(settings.DOWNLOADS_ROOT) / f"{job.id}-live.log"
+
+    try:
+        with log_path.open("w", encoding="utf-8") as log_file:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=log_file,
+                text=True,
+                start_new_session=os.name != "nt",
+            )
+            with _live_processes_lock:
+                _live_processes[job_id] = process
+            return_code = process.wait()
+
+        with _live_processes_lock:
+            _live_processes.pop(job_id, None)
+
+        job.refresh_from_db()
+        if job.status == DownloadJob.Status.STOPPING:
+            _update_job(job_id, status=DownloadJob.Status.POSTPROCESSING, progress=96)
+            _finalize_downloaded_file(job_id, DownloadJob.Status.STOPPED)
+            return
+        if return_code != 0:
+            raise DownloadError(_live_error_message(log_path))
+
+        _update_job(job_id, status=DownloadJob.Status.POSTPROCESSING, progress=96)
+        _finalize_downloaded_file(job_id, DownloadJob.Status.COMPLETED)
+    except Exception as exc:
+        with _live_processes_lock:
+            _live_processes.pop(job_id, None)
+        DownloadJob.objects.filter(pk=job_id).update(status=DownloadJob.Status.FAILED, error=str(exc))
+
+
+def _finalize_downloaded_file(job_id: int, final_status: str) -> None:
+    job = DownloadJob.objects.get(pk=job_id)
+    downloaded_file = _find_final_file(job)
+    if not downloaded_file:
+        raise DownloadError("완료된 파일을 찾을 수 없습니다.")
+
+    final_file = rename_completed_file(job, downloaded_file, job.title or downloaded_file.stem)
+    DownloadedFile.objects.update_or_create(
+        job_id=job_id,
+        defaults={
+            "title": job.title or final_file.stem,
+            "format": job.format,
+            "quality": job.selected_quality,
+            "filename": final_file.name,
+            "path": str(final_file),
+            "size": final_file.stat().st_size,
+        },
+    )
+    DownloadJob.objects.filter(pk=job_id).update(status=final_status, progress=100, error="")
+
+
+def _request_process_stop(process: subprocess.Popen) -> None:
+    try:
+        if os.name == "nt":
+            process.terminate()
+        else:
+            os.killpg(process.pid, signal.SIGINT)
+        for _ in range(30):
+            if process.poll() is not None:
+                return
+            time.sleep(0.1)
+        process.terminate()
+    except ProcessLookupError:
+        return
+
+
+def _live_error_message(log_path: Path) -> str:
+    message = ""
+    if log_path.is_file():
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        message = "\n".join(lines[-3:]).strip()
+    lowered = message.lower()
+    if "live" in lowered and any(word in lowered for word in ("start", "fragment", "section", "dvr")):
+        return "YouTube가 과거 라이브 구간을 제공하지 않아 해당 구간부터 녹화할 수 없습니다."
+    return message or "라이브 녹화에 실패했습니다."
 
 
 def _progress_hook(job_id: int):
@@ -333,6 +537,6 @@ def _find_final_file(job: DownloadJob) -> Path | None:
         if candidate.is_file() and candidate.suffix.lower() == f".{preferred_ext}":
             return candidate
     for candidate in candidates:
-        if candidate.is_file() and not candidate.name.endswith((".part", ".ytdl")):
+        if candidate.is_file() and not candidate.name.endswith((".part", ".ytdl", ".log")):
             return candidate
     return None

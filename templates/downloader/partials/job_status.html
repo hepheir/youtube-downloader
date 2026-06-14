@@ -1,6 +1,6 @@
 <article
   class="job-card"
-  {% if job.status == "queued" or job.status == "running" or job.status == "postprocessing" %}
+  {% if job.status == "queued" or job.status == "running" or job.status == "postprocessing" or job.status == "stopping" %}
     hx-get="{% url 'downloader:job_status' job.id %}"
     hx-trigger="every 2s"
     hx-swap="outerHTML"
@@ -9,7 +9,13 @@
   <div class="job-topline">
     <div>
       <strong>{{ job.title|default:job.url }}</strong>
-      <span>{{ job.get_format_display }} · {{ job.selected_quality }}{% if job.format == "mp4" and job.selected_quality != "best" %}p{% elif job.format == "mp3" %} kbps{% endif %}</span>
+      <span>
+        {% if job.job_type == "live" %}LIVE · {% endif %}
+        {{ job.get_format_display }} · {{ job.selected_quality }}{% if job.format == "mp4" and job.selected_quality != "best" %}p{% elif job.format == "mp3" %} kbps{% endif %}
+        {% if job.job_type == "live" and job.live_mode %}
+          · {{ job.get_live_mode_display }}{% if job.live_mode == "rewind_minutes" and job.rewind_minutes %} {{ job.rewind_minutes }}분{% endif %}
+        {% endif %}
+      </span>
     </div>
     <span class="status-badge status-{{ job.status }}">{{ job.get_status_display }}</span>
   </div>
@@ -18,9 +24,26 @@
   </div>
   <div class="job-status">
     <span>{{ job.updated_at|date:"H:i:s" }}</span>
-    <span>{{ job.progress }}%</span>
+    {% if job.job_type == "live" and job.status == "running" %}
+      <span>녹화 중</span>
+    {% elif job.job_type == "live" and job.status == "stopping" %}
+      <span>중지 처리 중</span>
+    {% else %}
+      <span>{{ job.progress }}%</span>
+    {% endif %}
   </div>
-  {% if job.status == "completed" and job.downloaded_file %}
+  {% if job.job_type == "live" and job.status == "running" %}
+    <form
+      hx-post="{% url 'downloader:stop_job' job.id %}"
+      hx-target="closest article"
+      hx-swap="outerHTML"
+      class="job-action-form"
+    >
+      {% csrf_token %}
+      <button class="danger" type="submit">여기까지만 저장</button>
+    </form>
+  {% endif %}
+  {% if job.status == "completed" and job.downloaded_file or job.status == "stopped" and job.downloaded_file %}
     <a class="button" href="{% url 'downloader:download_file' job.downloaded_file.id %}">파일 다운로드</a>
   {% elif job.status == "failed" %}
     <p class="error-text">{{ job.error }}</p>

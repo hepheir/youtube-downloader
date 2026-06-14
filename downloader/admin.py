@@ -12,8 +12,8 @@ class VideoInfoAdmin(admin.ModelAdmin):
 
 @admin.register(DownloadJob)
 class DownloadJobAdmin(admin.ModelAdmin):
-    list_display = ("id", "title", "format", "selected_quality", "status", "progress", "created_at")
-    list_filter = ("format", "status")
+    list_display = ("id", "title", "job_type", "format", "selected_quality", "status", "progress", "created_at")
+    list_filter = ("job_type", "format", "status")
     search_fields = ("title", "url")
     readonly_fields = ("created_at", "updated_at")
 
@@ -24,4 +24,3 @@ class DownloadedFileAdmin(admin.ModelAdmin):
     list_filter = ("format",)
     search_fields = ("title", "filename")
     readonly_fields = ("created_at",)
-

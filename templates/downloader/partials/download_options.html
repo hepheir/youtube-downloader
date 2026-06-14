@@ -3,7 +3,7 @@
     <img src="{{ video.thumbnail }}" alt="">
   {% endif %}
   <div>
-    <span class="eyebrow">Video</span>
+    <span class="eyebrow">{{ live_status_label }}</span>
     <h2>{{ video.title|default:"제목 없음" }}</h2>
     <p>
       {% if video.duration %}{{ video.duration }}초 · {% endif %}
@@ -18,6 +18,7 @@
   </div>
 </div>
 
+{% if is_active_live or is_upcoming_live %}
 <form
   hx-post="{% url 'downloader:create_job' %}"
   hx-target="#job-output"
@@ -26,6 +27,65 @@
 >
   {% csrf_token %}
   <input type="hidden" name="url" value="{{ video.url }}">
+  <input type="hidden" name="job_type" value="live">
+  <input type="hidden" name="format" value="mp4">
+
+  <fieldset id="mp4-quality" class="chip-group">
+    <legend>MP4 화질</legend>
+    <label class="choice">
+      <input type="radio" name="quality" value="{{ best_quality }}" {% if default_mp4_quality == best_quality %}checked{% endif %}>
+      <span>최고화질</span>
+    </label>
+    {% for height in video.available_mp4_heights %}
+      <label class="choice">
+        <input type="radio" name="quality" value="{{ height }}" {% if default_mp4_quality == height|stringformat:"s" %}checked{% endif %}>
+        <span>{{ height }}p</span>
+      </label>
+    {% endfor %}
+  </fieldset>
+
+  <fieldset class="chip-group">
+    <legend>녹화 방식</legend>
+    {% if is_upcoming_live %}
+      <label class="choice">
+        <input type="radio" name="live_mode" value="wait_start" checked>
+        <span>시작할 때까지 대기</span>
+      </label>
+    {% else %}
+      <label class="choice">
+        <input type="radio" name="live_mode" value="from_now" checked>
+        <span>현재부터</span>
+      </label>
+      <label class="choice">
+        <input type="radio" name="live_mode" value="from_start">
+        <span>처음부터</span>
+      </label>
+      <label class="choice">
+        <input type="radio" name="live_mode" value="rewind_minutes">
+        <span>몇 분 전부터</span>
+      </label>
+    {% endif %}
+  </fieldset>
+
+  {% if is_active_live %}
+    <label class="inline-input" for="rewind-minutes">
+      <span>몇 분 전</span>
+      <input id="rewind-minutes" name="rewind_minutes" type="number" min="1" step="1" value="10">
+    </label>
+  {% endif %}
+
+  <button class="wide-action" type="submit">라이브 녹화 시작</button>
+</form>
+{% else %}
+<form
+  hx-post="{% url 'downloader:create_job' %}"
+  hx-target="#job-output"
+  hx-swap="afterbegin"
+  class="download-form"
+>
+  {% csrf_token %}
+  <input type="hidden" name="url" value="{{ video.url }}">
+  <input type="hidden" name="job_type" value="video">
 
   <fieldset class="segmented-control">
     <legend>포맷</legend>
@@ -89,3 +149,4 @@
     syncQuality();
   })();
 </script>
+{% endif %}

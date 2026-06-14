@@ -160,7 +160,20 @@ input[type="url"] {
   outline: none;
 }
 
-input[type="url"]:focus {
+input[type="number"] {
+  width: 120px;
+  min-height: 40px;
+  border: 1px solid #bfccd4;
+  border-radius: 8px;
+  background: #fbfcfd;
+  padding: 0 12px;
+  color: #17202a;
+  font: inherit;
+  outline: none;
+}
+
+input[type="url"]:focus,
+input[type="number"]:focus {
   border-color: #2f7f75;
   box-shadow: 0 0 0 3px rgba(47, 127, 117, 0.14);
 }
@@ -281,6 +294,14 @@ button.danger {
   margin-top: 18px;
 }
 
+.inline-input {
+  display: inline-flex;
+  gap: 10px;
+  align-items: center;
+  margin: 0 0 16px;
+  font-weight: 800;
+}
+
 fieldset {
   border: 0;
   margin: 0 0 16px;
@@ -345,6 +366,10 @@ fieldset {
 
 .job-card {
   padding: 16px;
+}
+
+.job-action-form {
+  margin: 12px 0 0;
 }
 
 .job-topline {
@@ -478,7 +503,8 @@ fieldset {
   .video-summary,
   .file-row,
   .file-actions,
-  .job-topline {
+  .job-topline,
+  .inline-input {
     align-items: stretch;
     flex-direction: column;
   }
@@ -493,7 +519,8 @@ fieldset {
   }
 
   button,
-  .button {
+  .button,
+  input[type="number"] {
     width: 100%;
   }
 }

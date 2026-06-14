@@ -13,6 +13,10 @@ from .services import (
     analyze_video,
     create_job,
     default_mp4_quality,
+    is_active_live,
+    is_upcoming_live,
+    live_status_label,
+    stop_live_job,
 )
 
 
@@ -25,7 +29,9 @@ def index(request):
             "mp3_qualities": MP3_QUALITIES,
             "default_mp3_quality": DEFAULT_MP3_QUALITY,
             "files": DownloadedFile.objects.select_related("job")[:25],
-            "jobs": DownloadJob.objects.exclude(status=DownloadJob.Status.COMPLETED)[:10],
+            "jobs": DownloadJob.objects.exclude(
+                status__in=[DownloadJob.Status.COMPLETED, DownloadJob.Status.STOPPED]
+            )[:10],
         },
     )
 
@@ -47,6 +53,9 @@ def analyze(request):
             "default_mp3_quality": DEFAULT_MP3_QUALITY,
             "default_mp4_quality": default_mp4_quality(video.available_mp4_heights),
             "best_quality": BEST_QUALITY,
+            "is_active_live": is_active_live(video),
+            "is_upcoming_live": is_upcoming_live(video),
+            "live_status_label": live_status_label(video),
         },
     )
 
@@ -58,6 +67,9 @@ def create_download_job(request):
             request.POST.get("url", ""),
             request.POST.get("format", ""),
             request.POST.get("quality", ""),
+            request.POST.get("job_type", DownloadJob.JobType.VIDEO),
+            request.POST.get("live_mode", ""),
+            request.POST.get("rewind_minutes", ""),
         )
     except ValueError as exc:
         return HttpResponseBadRequest(str(exc))
@@ -68,6 +80,18 @@ def create_download_job(request):
 @require_GET
 def job_status(request, job_id):
     job = get_object_or_404(DownloadJob.objects.select_related("downloaded_file"), pk=job_id)
+    return render(request, "downloader/partials/job_status.html", {"job": job})
+
+
+@require_POST
+def stop_job(request, job_id):
+    try:
+        job = stop_live_job(job_id)
+    except DownloadJob.DoesNotExist:
+        raise Http404("작업을 찾을 수 없습니다.") from None
+    except ValueError as exc:
+        return HttpResponseBadRequest(str(exc))
+
     return render(request, "downloader/partials/job_status.html", {"job": job})
 
 
@@ -89,4 +113,3 @@ def delete_file(request, file_id):
     downloaded.delete()
     messages.success(request, "파일을 삭제했습니다.")
     return redirect("downloader:index")
-
