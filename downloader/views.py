@@ -17,6 +17,7 @@ from .services import (
     is_upcoming_live,
     live_status_label,
     stop_live_job,
+    supports_live_dvr,
 )
 
 
@@ -56,6 +57,7 @@ def analyze(request):
             "is_active_live": is_active_live(video),
             "is_upcoming_live": is_upcoming_live(video),
             "live_status_label": live_status_label(video),
+            "supports_live_dvr": supports_live_dvr(video),
         },
     )
 
@@ -70,6 +72,7 @@ def create_download_job(request):
             request.POST.get("job_type", DownloadJob.JobType.VIDEO),
             request.POST.get("live_mode", ""),
             request.POST.get("rewind_minutes", ""),
+            request.POST.get("use_fast_catchup") == "1",
         )
     except ValueError as exc:
         return HttpResponseBadRequest(str(exc))

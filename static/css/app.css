@@ -321,6 +321,10 @@ fieldset {
   cursor: pointer;
 }
 
+.choice[hidden] {
+  display: none;
+}
+
 .segmented-control {
   display: flex;
   gap: 8px;

@@ -50,6 +50,7 @@ class DownloadJob(models.Model):
     live_mode = models.CharField(max_length=20, choices=LiveMode.choices, blank=True)
     rewind_minutes = models.PositiveIntegerField(null=True, blank=True)
     live_recorded_seconds = models.PositiveIntegerField(null=True, blank=True)
+    use_fast_catchup = models.BooleanField(default=False)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
     progress = models.PositiveSmallIntegerField(default=0)
     error = models.TextField(blank=True)

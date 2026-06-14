@@ -10,14 +10,18 @@ from .services import (
     BEST_QUALITY,
     DEFAULT_MP3_QUALITY,
     _find_live_recording_file,
+    _initial_hls_segments_for_job,
+    _merge_hls_segments,
     build_live_ytdlp_command,
     build_display_filename,
     build_ytdlp_options,
     create_job,
     default_mp4_quality,
     extract_mp4_heights,
+    extract_live_hls_formats,
     is_active_live,
     is_upcoming_live,
+    parse_hls_playlist,
     quality_label,
     rename_completed_file,
     read_media_duration_seconds,
@@ -25,6 +29,7 @@ from .services import (
     stop_live_job,
     unique_path,
     validate_public_url,
+    HlsSegment,
 )
 from .templatetags.duration_filters import duration_label
 
@@ -47,6 +52,30 @@ class ServiceTests(TestCase):
         }
 
         self.assertEqual(extract_mp4_heights(info), [720, 1080])
+
+    def test_extract_live_hls_formats_detects_dvr_formats(self):
+        info = {
+            "formats": [
+                {
+                    "format_id": "300",
+                    "protocol": "m3u8_native",
+                    "height": 720,
+                    "url": "https://example.com/playlist/index.m3u8?playlist_type/DVR",
+                    "manifest_url": "",
+                },
+                {
+                    "format_id": "18",
+                    "protocol": "https",
+                    "height": 360,
+                    "url": "https://example.com/video.mp4",
+                },
+            ]
+        }
+
+        formats = extract_live_hls_formats(info)
+
+        self.assertEqual(formats[0]["format_id"], "300")
+        self.assertEqual(formats[0]["height"], 720)
 
     def test_default_mp4_quality_prefers_720_or_best_available_below(self):
         self.assertEqual(default_mp4_quality([360, 720, 1080]), "720")
@@ -81,6 +110,42 @@ class ServiceTests(TestCase):
                 live_mode=DownloadJob.LiveMode.REWIND_MINUTES,
                 rewind_minutes="0",
             )
+
+    def test_create_live_job_stores_fast_catchup_when_dvr_supported(self):
+        VideoInfo.objects.create(
+            url="https://example.com/watch?v=1",
+            title="Live",
+            raw_metadata={"supports_live_dvr": True},
+        )
+
+        job = create_job(
+            "https://example.com/watch?v=1",
+            DownloadJob.Format.MP4,
+            "720",
+            job_type=DownloadJob.JobType.LIVE,
+            live_mode=DownloadJob.LiveMode.FROM_START,
+            use_fast_catchup=True,
+        )
+
+        self.assertTrue(job.use_fast_catchup)
+
+    def test_create_live_job_forces_fast_catchup_off_without_dvr(self):
+        VideoInfo.objects.create(
+            url="https://example.com/watch?v=1",
+            title="Live",
+            raw_metadata={"supports_live_dvr": False},
+        )
+
+        job = create_job(
+            "https://example.com/watch?v=1",
+            DownloadJob.Format.MP4,
+            "720",
+            job_type=DownloadJob.JobType.LIVE,
+            live_mode=DownloadJob.LiveMode.FROM_START,
+            use_fast_catchup=True,
+        )
+
+        self.assertFalse(job.use_fast_catchup)
 
     def test_build_mp3_ytdlp_options(self):
         job = DownloadJob.objects.create(
@@ -170,6 +235,56 @@ class ServiceTests(TestCase):
         self.assertIn("*-600-999999", command)
         self.assertNotIn("--hls-prefer-native", command)
         self.assertNotIn("--concurrent-fragments", command)
+
+    def test_parse_hls_playlist_reads_segments_and_endlist(self):
+        playlist = "\n".join(
+            [
+                "#EXTM3U",
+                "#EXT-X-MEDIA-SEQUENCE:42",
+                "#EXTINF:6.0,",
+                "seg42.ts",
+                "#EXTINF:5.5,",
+                "https://cdn.example.com/seg43.ts",
+                "#EXT-X-ENDLIST",
+            ]
+        )
+
+        segments, endlist_seen = parse_hls_playlist(playlist, "https://example.com/live/index.m3u8")
+
+        self.assertTrue(endlist_seen)
+        self.assertEqual([segment.sequence for segment in segments], [42, 43])
+        self.assertEqual(segments[0].duration, 6.0)
+        self.assertEqual(segments[0].url, "https://example.com/live/seg42.ts")
+
+    def test_initial_hls_segments_for_rewind_selects_recent_minutes(self):
+        job = DownloadJob.objects.create(
+            url="https://example.com/watch?v=1",
+            job_type=DownloadJob.JobType.LIVE,
+            format=DownloadJob.Format.MP4,
+            selected_quality="720",
+            live_mode=DownloadJob.LiveMode.REWIND_MINUTES,
+            rewind_minutes=1,
+        )
+        segments = [HlsSegment(index, f"https://example.com/{index}.ts", 30.0) for index in range(4)]
+
+        selected = _initial_hls_segments_for_job(job, segments)
+
+        self.assertEqual([segment.sequence for segment in selected], [2, 3])
+
+    def test_merge_hls_segments_invokes_ffmpeg_concat(self):
+        tmp_dir = Path(self.enterContext(__import__("tempfile").TemporaryDirectory()))
+        segments = [tmp_dir / "1.ts", tmp_dir / "2.ts"]
+        for segment in segments:
+            segment.write_text("segment")
+        output = tmp_dir / "out.mp4"
+        completed = subprocess.CompletedProcess(args=["ffmpeg"], returncode=0, stdout="", stderr="")
+
+        with patch("downloader.services.subprocess.run", return_value=completed) as run:
+            _merge_hls_segments(segments, output)
+
+        command = run.call_args.args[0]
+        self.assertIn("ffmpeg", command)
+        self.assertIn(str(output), command)
 
     def test_live_status_helpers_read_metadata(self):
         active = VideoInfo(raw_metadata={"is_live": True, "live_status": "is_live"})
@@ -314,10 +429,38 @@ class ViewTests(TestCase):
         self.assertContains(response, 'id="rewind-minutes-field" hidden')
         self.assertNotContains(response, "192 kbps")
 
+    def test_analyze_renders_fast_catchup_checkbox_for_dvr_live(self):
+        video = VideoInfo(
+            url="https://example.com/watch?v=1",
+            title="Live Sample",
+            available_mp4_heights=[720],
+            raw_metadata={"is_live": True, "live_status": "is_live", "supports_live_dvr": True},
+        )
+        with patch("downloader.views.analyze_video", return_value=video):
+            response = self.client.post(reverse("downloader:analyze"), {"url": video.url})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "빠른 따라잡기 사용")
+        self.assertContains(response, 'name="use_fast_catchup" value="1" checked')
+
+    def test_analyze_hides_fast_catchup_checkbox_without_dvr(self):
+        video = VideoInfo(
+            url="https://example.com/watch?v=1",
+            title="Live Sample",
+            available_mp4_heights=[720],
+            raw_metadata={"is_live": True, "live_status": "is_live", "supports_live_dvr": False},
+        )
+        with patch("downloader.views.analyze_video", return_value=video):
+            response = self.client.post(reverse("downloader:analyze"), {"url": video.url})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "빠른 따라잡기 사용")
+
     def test_css_hides_hidden_inline_inputs(self):
         css = Path("static/css/app.css").read_text()
 
         self.assertIn(".inline-input[hidden]", css)
+        self.assertIn(".choice[hidden]", css)
         self.assertIn("display: none", css)
 
     def test_analyze_renders_upcoming_live_wait_option(self):

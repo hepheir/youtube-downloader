@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 import os
 import queue
@@ -9,7 +11,8 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
+from urllib.request import Request, urlopen
 
 from django.conf import settings
 from django.db import close_old_connections
@@ -29,10 +32,19 @@ _worker_started = False
 _worker_lock = threading.Lock()
 _live_processes: dict[int, subprocess.Popen] = {}
 _live_processes_lock = threading.Lock()
+_live_recorders: dict[int, threading.Event] = {}
+_live_recorders_lock = threading.Lock()
 
 
 class DownloadError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class HlsSegment:
+    sequence: int
+    url: str
+    duration: float
 
 
 def validate_public_url(url: str) -> str:
@@ -50,6 +62,28 @@ def extract_mp4_heights(info: dict) -> list[int]:
         if fmt.get("height") and fmt.get("vcodec") not in (None, "none")
     }
     return sorted(heights)
+
+
+def extract_live_hls_formats(info: dict) -> list[dict]:
+    formats = []
+    for fmt in info.get("formats") or []:
+        url = fmt.get("url") or ""
+        manifest_url = fmt.get("manifest_url") or ""
+        height = fmt.get("height")
+        if fmt.get("protocol") != "m3u8_native" or not height:
+            continue
+        if "playlist_type/DVR" not in url and "playlist_type/DVR" not in manifest_url:
+            continue
+        formats.append(
+            {
+                "format_id": fmt.get("format_id"),
+                "height": int(height),
+                "url": url,
+                "manifest_url": manifest_url,
+                "protocol": fmt.get("protocol"),
+            }
+        )
+    return sorted(formats, key=lambda item: item["height"])
 
 
 def default_mp4_quality(heights: list[int]) -> str:
@@ -81,6 +115,10 @@ def live_status_label(video: VideoInfo) -> str:
     return "일반 영상"
 
 
+def supports_live_dvr(video: VideoInfo) -> bool:
+    return bool((video.raw_metadata or {}).get("supports_live_dvr"))
+
+
 def analyze_video(url: str) -> VideoInfo:
     import yt_dlp
 
@@ -96,6 +134,7 @@ def analyze_video(url: str) -> VideoInfo:
         sanitized = ydl.sanitize_info(info)
 
     heights = extract_mp4_heights(sanitized)
+    live_hls_formats = extract_live_hls_formats(sanitized)
     raw_metadata = {
         "id": sanitized.get("id"),
         "extractor": sanitized.get("extractor"),
@@ -106,6 +145,8 @@ def analyze_video(url: str) -> VideoInfo:
         "release_timestamp": sanitized.get("release_timestamp"),
         "was_live": sanitized.get("was_live"),
         "availability": sanitized.get("availability"),
+        "supports_live_dvr": bool(live_hls_formats),
+        "live_hls_formats": live_hls_formats,
     }
     video, _ = VideoInfo.objects.update_or_create(
         url=cleaned,
@@ -271,6 +312,7 @@ def create_job(
     job_type: str = DownloadJob.JobType.VIDEO,
     live_mode: str = "",
     rewind_minutes: str | int | None = None,
+    use_fast_catchup: bool = False,
 ) -> DownloadJob:
     cleaned = validate_public_url(url)
     if job_type not in DownloadJob.JobType.values:
@@ -304,8 +346,15 @@ def create_job(
                 raise ValueError("몇 분 전부터 녹화할지 1분 이상으로 입력해 주세요.")
     else:
         live_mode = ""
+        use_fast_catchup = False
 
-    title = VideoInfo.objects.filter(url=cleaned).values_list("title", flat=True).first() or ""
+    video = VideoInfo.objects.filter(url=cleaned).first()
+    title = video.title if video else ""
+    if not video or not supports_live_dvr(video):
+        use_fast_catchup = False
+    if live_mode not in {DownloadJob.LiveMode.FROM_START, DownloadJob.LiveMode.REWIND_MINUTES}:
+        use_fast_catchup = False
+
     job = DownloadJob.objects.create(
         url=cleaned,
         title=title,
@@ -314,6 +363,7 @@ def create_job(
         selected_quality=quality,
         live_mode=live_mode,
         rewind_minutes=parsed_rewind_minutes,
+        use_fast_catchup=use_fast_catchup,
     )
     enqueue_job(job.id)
     return job
@@ -332,6 +382,10 @@ def stop_live_job(job_id: int) -> DownloadJob:
         process = _live_processes.get(job_id)
     if process and process.poll() is None:
         _request_process_stop(process)
+    with _live_recorders_lock:
+        stop_event = _live_recorders.get(job_id)
+    if stop_event:
+        stop_event.set()
     job.refresh_from_db()
     return job
 
@@ -378,6 +432,9 @@ def _worker_loop() -> None:
 def _run_job(job_id: int) -> None:
     job = DownloadJob.objects.get(pk=job_id)
     if job.job_type == DownloadJob.JobType.LIVE:
+        if _should_use_fast_catchup(job):
+            _run_fast_catchup_live_job(job_id)
+            return
         _run_live_job(job_id)
         return
 
@@ -419,6 +476,278 @@ def _run_job(job_id: int) -> None:
             status=DownloadJob.Status.FAILED,
             error=str(exc),
         )
+
+
+def _should_use_fast_catchup(job: DownloadJob) -> bool:
+    return job.use_fast_catchup and job.live_mode in {
+        DownloadJob.LiveMode.FROM_START,
+        DownloadJob.LiveMode.REWIND_MINUTES,
+    }
+
+
+def _run_fast_catchup_live_job(job_id: int) -> None:
+    job = DownloadJob.objects.get(pk=job_id)
+    _update_job(job_id, status=DownloadJob.Status.RUNNING, progress=5, error="", live_recorded_seconds=0)
+    stop_event = threading.Event()
+    with _live_recorders_lock:
+        _live_recorders[job_id] = stop_event
+
+    try:
+        output_path, recorded_seconds = _record_hls_live(job, stop_event)
+        if not output_path:
+            raise DownloadError("완료된 라이브 녹화 조각을 찾을 수 없습니다.")
+
+        with _live_recorders_lock:
+            _live_recorders.pop(job_id, None)
+
+        job.refresh_from_db()
+        final_status = DownloadJob.Status.STOPPED if job.status == DownloadJob.Status.STOPPING else DownloadJob.Status.COMPLETED
+        _update_job(job_id, status=DownloadJob.Status.POSTPROCESSING, progress=96)
+        final_file = rename_completed_file(job, output_path, job.title or output_path.stem)
+        DownloadedFile.objects.update_or_create(
+            job_id=job_id,
+            defaults={
+                "title": job.title or final_file.stem,
+                "format": job.format,
+                "quality": job.selected_quality,
+                "filename": final_file.name,
+                "path": str(final_file),
+                "size": final_file.stat().st_size,
+            },
+        )
+        DownloadJob.objects.filter(pk=job_id).update(
+            status=final_status,
+            progress=100,
+            error="",
+            live_recorded_seconds=recorded_seconds,
+        )
+    except Exception as exc:
+        stop_event.set()
+        with _live_recorders_lock:
+            _live_recorders.pop(job_id, None)
+        DownloadJob.objects.filter(pk=job_id).update(status=DownloadJob.Status.FAILED, error=str(exc))
+
+
+def _record_hls_live(job: DownloadJob, stop_event: threading.Event) -> tuple[Path | None, int]:
+    output_dir = Path(settings.DOWNLOADS_ROOT)
+    segment_dir = output_dir / f"{job.id}-segments"
+    segment_dir.mkdir(parents=True, exist_ok=True)
+    downloaded: dict[int, tuple[Path, float]] = {}
+    attempted: set[int] = set()
+    initial_selection_done = False
+    endlist_seen = False
+    playlist_url = _select_live_hls_playlist_url(job)
+    if not playlist_url:
+        raise DownloadError("빠른 따라잡기에 사용할 DVR HLS 포맷을 찾을 수 없습니다.")
+
+    while not stop_event.is_set():
+        job.refresh_from_db(fields=["status"])
+        if job.status == DownloadJob.Status.STOPPING:
+            stop_event.set()
+            break
+
+        try:
+            playlist_text = _fetch_text(playlist_url)
+        except DownloadError:
+            refreshed_url = _refresh_live_hls_playlist_url(job)
+            if not refreshed_url or refreshed_url == playlist_url:
+                raise
+            playlist_url = refreshed_url
+            playlist_text = _fetch_text(playlist_url)
+
+        segments, endlist_seen = parse_hls_playlist(playlist_text, playlist_url)
+        if not segments:
+            if endlist_seen:
+                break
+            stop_event.wait(2)
+            continue
+
+        if not initial_selection_done:
+            selected = _initial_hls_segments_for_job(job, segments)
+            initial_selection_done = True
+        else:
+            selected = segments
+
+        pending = [segment for segment in selected if segment.sequence not in downloaded and segment.sequence not in attempted]
+        for segment in pending:
+            attempted.add(segment.sequence)
+
+        if pending:
+            for segment, path in _download_hls_segments(pending, segment_dir, stop_event):
+                downloaded[segment.sequence] = (path, segment.duration)
+                recorded_seconds = int(sum(duration for _, duration in downloaded.values()))
+                _update_job(job.id, live_recorded_seconds=recorded_seconds)
+
+        if endlist_seen:
+            break
+        stop_event.wait(2)
+
+    if not downloaded:
+        return None, 0
+
+    output_path = output_dir / f"{job.id}-hls.mp4"
+    _merge_hls_segments([downloaded[key][0] for key in sorted(downloaded)], output_path)
+    recorded_seconds = int(sum(downloaded[key][1] for key in downloaded))
+    return output_path, recorded_seconds
+
+
+def _select_live_hls_playlist_url(job: DownloadJob) -> str:
+    video = VideoInfo.objects.filter(url=job.url).first()
+    if not video:
+        return ""
+    live_hls_formats = (video.raw_metadata or {}).get("live_hls_formats") or []
+    selected = _select_live_hls_format(live_hls_formats, job.selected_quality)
+    return selected.get("url") or selected.get("manifest_url") or ""
+
+
+def _refresh_live_hls_playlist_url(job: DownloadJob) -> str:
+    video = analyze_video(job.url)
+    live_hls_formats = (video.raw_metadata or {}).get("live_hls_formats") or []
+    selected = _select_live_hls_format(live_hls_formats, job.selected_quality)
+    return selected.get("url") or selected.get("manifest_url") or ""
+
+
+def _select_live_hls_format(formats: list[dict], quality: str) -> dict:
+    if not formats:
+        return {}
+    sorted_formats = sorted(formats, key=lambda item: int(item.get("height") or 0))
+    if quality == BEST_QUALITY:
+        return sorted_formats[-1]
+    height = int(quality)
+    below_or_equal = [fmt for fmt in sorted_formats if int(fmt.get("height") or 0) <= height]
+    return below_or_equal[-1] if below_or_equal else sorted_formats[0]
+
+
+def parse_hls_playlist(playlist_text: str, playlist_url: str) -> tuple[list[HlsSegment], bool]:
+    media_sequence = 0
+    next_duration = None
+    segment_index = 0
+    segments = []
+    endlist_seen = False
+
+    for raw_line in playlist_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            try:
+                media_sequence = int(line.split(":", 1)[1])
+            except ValueError:
+                media_sequence = 0
+        elif line.startswith("#EXTINF:"):
+            try:
+                next_duration = float(line.split(":", 1)[1].split(",", 1)[0])
+            except ValueError:
+                next_duration = 0.0
+        elif line == "#EXT-X-ENDLIST":
+            endlist_seen = True
+        elif not line.startswith("#"):
+            duration = next_duration if next_duration is not None else 0.0
+            segments.append(
+                HlsSegment(
+                    sequence=media_sequence + segment_index,
+                    url=urljoin(playlist_url, line),
+                    duration=duration,
+                )
+            )
+            segment_index += 1
+            next_duration = None
+
+    return segments, endlist_seen
+
+
+def _initial_hls_segments_for_job(job: DownloadJob, segments: list[HlsSegment]) -> list[HlsSegment]:
+    if job.live_mode != DownloadJob.LiveMode.REWIND_MINUTES:
+        return segments
+
+    target_seconds = int(job.rewind_minutes or 0) * 60
+    if target_seconds <= 0:
+        return segments
+
+    selected = []
+    total = 0.0
+    for segment in reversed(segments):
+        selected.append(segment)
+        total += segment.duration
+        if total >= target_seconds:
+            break
+    return list(reversed(selected))
+
+
+def _download_hls_segments(
+    segments: list[HlsSegment],
+    segment_dir: Path,
+    stop_event: threading.Event,
+) -> list[tuple[HlsSegment, Path]]:
+    completed = []
+    max_workers = max(1, int(settings.LIVE_CONCURRENT_FRAGMENTS))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(_download_hls_segment, segment, segment_dir): segment
+            for segment in segments
+            if not stop_event.is_set()
+        }
+        for future in as_completed(futures):
+            if stop_event.is_set():
+                break
+            segment = futures[future]
+            completed.append((segment, future.result()))
+    return completed
+
+
+def _download_hls_segment(segment: HlsSegment, segment_dir: Path) -> Path:
+    target = segment_dir / f"{segment.sequence:012d}.ts"
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+
+    request = Request(segment.url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            data = response.read()
+    except OSError as exc:
+        raise DownloadError(f"라이브 조각 다운로드에 실패했습니다: {exc}") from exc
+
+    if not data:
+        raise DownloadError("빈 라이브 조각을 받았습니다.")
+    target.write_bytes(data)
+    return target
+
+
+def _fetch_text(url: str) -> str:
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.read().decode("utf-8", errors="replace")
+    except OSError as exc:
+        raise DownloadError(f"라이브 재생목록을 가져오지 못했습니다: {exc}") from exc
+
+
+def _merge_hls_segments(segment_paths: list[Path], output_path: Path) -> None:
+    concat_path = output_path.with_suffix(".concat.txt")
+    concat_path.write_text(
+        "".join(f"file '{_ffmpeg_concat_quote(path)}'\n" for path in segment_paths),
+        encoding="utf-8",
+    )
+    command = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_path),
+        "-c",
+        "copy",
+        str(output_path),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise DownloadError(result.stderr.strip() or "라이브 조각 병합에 실패했습니다.")
+
+
+def _ffmpeg_concat_quote(path: Path) -> str:
+    return str(path).replace("'", "'\\''")
 
 
 def _run_live_job(job_id: int) -> None:

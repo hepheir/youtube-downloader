@@ -72,6 +72,12 @@
       <span>몇 분 전</span>
       <input id="rewind-minutes" name="rewind_minutes" type="number" min="1" step="1" value="10">
     </label>
+    {% if supports_live_dvr %}
+      <label class="choice fast-catchup-choice" id="fast-catchup-field">
+        <input type="checkbox" name="use_fast_catchup" value="1" checked>
+        <span>빠른 따라잡기 사용</span>
+      </label>
+    {% endif %}
   {% endif %}
 
   <button class="wide-action" type="submit">라이브 녹화 시작</button>
@@ -81,10 +87,14 @@
   (function () {
     const form = document.currentScript.previousElementSibling;
     const rewindField = form.querySelector("#rewind-minutes-field");
+    const fastCatchupField = form.querySelector("#fast-catchup-field");
 
     function syncRewindField() {
       const selectedMode = form.querySelector("input[name='live_mode']:checked");
       rewindField.hidden = !selectedMode || selectedMode.value !== "rewind_minutes";
+      if (fastCatchupField) {
+        fastCatchupField.hidden = !selectedMode || !["from_start", "rewind_minutes"].includes(selectedMode.value);
+      }
     }
 
     form.addEventListener("change", syncRewindField);
