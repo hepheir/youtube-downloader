@@ -240,7 +240,14 @@ class ViewTests(TestCase):
         self.assertContains(response, "라이브 녹화 시작")
         self.assertContains(response, "현재부터")
         self.assertContains(response, "몇 분 전부터")
+        self.assertContains(response, 'id="rewind-minutes-field" hidden')
         self.assertNotContains(response, "192 kbps")
+
+    def test_css_hides_hidden_inline_inputs(self):
+        css = Path("static/css/app.css").read_text()
+
+        self.assertIn(".inline-input[hidden]", css)
+        self.assertIn("display: none", css)
 
     def test_analyze_renders_upcoming_live_wait_option(self):
         video = VideoInfo(

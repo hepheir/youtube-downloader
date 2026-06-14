@@ -68,7 +68,7 @@
   </fieldset>
 
   {% if is_active_live %}
-    <label class="inline-input" for="rewind-minutes">
+    <label class="inline-input" for="rewind-minutes" id="rewind-minutes-field" hidden>
       <span>몇 분 전</span>
       <input id="rewind-minutes" name="rewind_minutes" type="number" min="1" step="1" value="10">
     </label>
@@ -76,6 +76,22 @@
 
   <button class="wide-action" type="submit">라이브 녹화 시작</button>
 </form>
+{% if is_active_live %}
+<script>
+  (function () {
+    const form = document.currentScript.previousElementSibling;
+    const rewindField = form.querySelector("#rewind-minutes-field");
+
+    function syncRewindField() {
+      const selectedMode = form.querySelector("input[name='live_mode']:checked");
+      rewindField.hidden = !selectedMode || selectedMode.value !== "rewind_minutes";
+    }
+
+    form.addEventListener("change", syncRewindField);
+    syncRewindField();
+  })();
+</script>
+{% endif %}
 {% else %}
 <form
   hx-post="{% url 'downloader:create_job' %}"
