@@ -198,7 +198,7 @@ def build_live_ytdlp_command(job: DownloadJob) -> list[str]:
         command.append("--live-from-start")
     elif job.live_mode == DownloadJob.LiveMode.REWIND_MINUTES:
         seconds = int(job.rewind_minutes or 0) * 60
-        command.extend(["--download-sections", f"*-{seconds}:inf"])
+        command.extend(["--download-sections", f"*-{seconds}-999999"])
 
     command.append(job.url)
     return command

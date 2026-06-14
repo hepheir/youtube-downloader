@@ -132,7 +132,7 @@ class ServiceTests(TestCase):
         command = build_live_ytdlp_command(job)
 
         self.assertIn("--download-sections", command)
-        self.assertIn("*-600:inf", command)
+        self.assertIn("*-600-999999", command)
 
     def test_live_status_helpers_read_metadata(self):
         active = VideoInfo(raw_metadata={"is_live": True, "live_status": "is_live"})
