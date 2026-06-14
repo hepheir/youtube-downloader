@@ -12,3 +12,29 @@ services:
       - ./data:/app/data
       - ./downloads:/app/downloads
     restart: unless-stopped
+    develop:
+      watch:
+        - path: ./config
+          action: sync+restart
+          target: /app/config
+          initial_sync: true
+        - path: ./downloader
+          action: sync+restart
+          target: /app/downloader
+          initial_sync: true
+        - path: ./templates
+          action: sync+restart
+          target: /app/templates
+          initial_sync: true
+        - path: ./static
+          action: sync+restart
+          target: /app/staticfiles
+          initial_sync: true
+        - path: ./manage.py
+          action: sync+restart
+          target: /app/manage.py
+          initial_sync: true
+        - path: ./requirements.txt
+          action: rebuild
+        - path: ./Dockerfile
+          action: rebuild

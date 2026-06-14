@@ -13,6 +13,12 @@ docker compose up --build
 
 브라우저에서 `http://localhost`으로 접속합니다.
 
+개발 중 파일 변경을 컨테이너에 자동 반영하려면 다음처럼 실행합니다.
+
+```bash
+docker compose up --watch
+```
+
 ## 기능
 
 - URL 분석 후 MP4 사용 가능 해상도 표시
